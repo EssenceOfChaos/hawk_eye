@@ -3,8 +3,8 @@ defmodule HawkEye.Oban do
   Reports Oban jobs to HawkEye heartbeat monitors, with no changes to your workers.
 
   [Create a heartbeat monitor](https://hawkeye.observer/monitors/new?type=heartbeat&utm_medium=docs&utm_source=hawk_eye&utm_campaign=elixir) in
-  HawkEye for each scheduled worker, with its period set to how often the job runs (and a
-  little grace time). No account yet? [Sign up free](https://hawkeye.observer/register?utm_medium=docs&utm_source=hawk_eye&utm_campaign=elixir). Then map each worker to its monitor's
+  HawkEye for each scheduled worker, on the worker's cron schedule (or a period set to how
+  often the job runs) and a little grace time. No account yet? [Sign up free](https://hawkeye.observer/register?utm_medium=docs&utm_source=hawk_eye&utm_campaign=elixir). Then map each worker to its monitor's
   ping token or ping URL:
 
       # config/runtime.exs
@@ -52,6 +52,11 @@ defmodule HawkEye.Oban do
     read it in the monitor's ping log in HawkEye. `false` sends only the worker name and attempt
     number. Turn it off if your error messages may contain personal or secret data.
   * `:include_duration` - `true` (default) sends how long a successful job took.
+  * `:report_start` - `true` also reports when each attempt starts, so HawkEye times each run
+    and alerts when one starts but doesn't finish within the monitor's maximum run time.
+    Defaults to `false`. A retried job starts again on each attempt: set the monitor's maximum
+    run time (under Advanced in HawkEye) long enough to cover the retries' backoff, or a
+    failed attempt waiting for its retry can be reported as a run that didn't finish.
   """
 
   require Logger
@@ -60,6 +65,7 @@ defmodule HawkEye.Oban do
 
   @handler_id "hawk_eye-oban"
   @events [[:oban, :job, :stop], [:oban, :job, :exception]]
+  @start_event [:oban, :job, :start]
 
   @doc """
   Attaches the telemetry handler with these options, replacing any earlier configuration.
@@ -74,11 +80,13 @@ defmodule HawkEye.Oban do
       fail_on: option(opts, :fail_on, [:final_attempt, :every_attempt]),
       cancelled: option(opts, :cancelled, [:ignore, :success, :fail]),
       include_error: Keyword.get(opts, :include_error, true) != false,
-      include_duration: Keyword.get(opts, :include_duration, true) != false
+      include_duration: Keyword.get(opts, :include_duration, true) != false,
+      report_start: Keyword.get(opts, :report_start, false) == true
     }
 
+    events = if config.report_start, do: [@start_event | @events], else: @events
     detach()
-    :telemetry.attach_many(@handler_id, @events, &__MODULE__.handle_event/4, config)
+    :telemetry.attach_many(@handler_id, events, &__MODULE__.handle_event/4, config)
   end
 
   @doc "Detaches the telemetry handler."
@@ -96,11 +104,25 @@ defmodule HawkEye.Oban do
       with %{job: %{worker: worker} = job} <- meta,
            {:ok, {base, token}} <- Map.fetch(config.workers, worker) do
         case action(event, meta, job, config) do
+          :start ->
+            # The start and the job's result are telemetry events in the job's own process: keep the task sending the start there, so
+            # the result waits for it and never reaches HawkEye first.
+            case HawkEye.start_run(url(base, token), []) do
+              {:ok, pid} when is_pid(pid) -> Process.put({__MODULE__, :start}, pid)
+              _ -> :ok
+            end
+
           :success ->
-            HawkEye.ping(url(base, token), message: success_message(measurements, config))
+            HawkEye.ping(url(base, token),
+              message: success_message(measurements, config),
+              after: take_start()
+            )
 
           :fail ->
-            HawkEye.fail(url(base, token), message: failure_message(event, meta, job, config))
+            HawkEye.fail(url(base, token),
+              message: failure_message(event, meta, job, config),
+              after: take_start()
+            )
 
           :ignore ->
             :ok
@@ -119,6 +141,8 @@ defmodule HawkEye.Oban do
     :ok
   end
 
+  defp action(@start_event, _meta, _job, %{report_start: true}), do: :start
+
   defp action([:oban, :job, :stop], %{state: state}, _job, config) do
     case state do
       :success -> :success
@@ -134,6 +158,8 @@ defmodule HawkEye.Oban do
   end
 
   defp action(_event, _meta, _job, _config), do: :ignore
+
+  defp take_start, do: Process.delete({__MODULE__, :start})
 
   defp final_attempt?(%{attempt: attempt, max_attempts: max})
        when is_integer(attempt) and is_integer(max),

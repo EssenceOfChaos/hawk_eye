@@ -91,6 +91,12 @@ defmodule HawkEyeTest do
   end
 
   describe "track/3" do
+    test "report the start first with start: true, then the result" do
+      assert HawkEye.track(@token, fn -> :done end, async: false, start: true) == :done
+      assert_received {:ping, "https://hawkeye.observer/ping/" <> @token <> "/start", _, "", _}
+      assert_received {:ping, "https://hawkeye.observer/ping/" <> @token, _, "", _}
+    end
+
     test "report success and return the function's value" do
       assert HawkEye.track(@token, fn -> {:ok, 42} end, async: false) == {:ok, 42}
       assert_received {:ping, "https://hawkeye.observer/ping/" <> @token, _, "", _}

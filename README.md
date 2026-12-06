@@ -29,7 +29,7 @@ card, and the Free plan includes 5 monitors. No API key is needed.
 ```elixir
 def deps do
   [
-    {:hawk_eye, "~> 0.1"}
+    {:hawk_eye, "~> 0.2"}
   ]
 end
 ```
@@ -37,8 +37,9 @@ end
 ## Setup
 
 **1. [Create a heartbeat monitor](https://hawkeye.observer/monitors/new?type=heartbeat&utm_medium=readme&utm_source=hawk_eye&utm_campaign=elixir)**
-in HawkEye for each scheduled worker (or Monitors → Monitor a cron job). Set the period to
-how often the job runs and the grace time to how late it may finish, then copy its ping URL.
+in HawkEye for each scheduled worker (or Monitors → Monitor a cron job). Choose *On a
+schedule* and give the worker's cron expression from your Oban Cron plugin, with its time
+zone (or set a period), and the grace time to how late it may finish; then copy its ping URL.
 
 **2. Map each worker to its ping URL**, usually from environment variables:
 
@@ -82,10 +83,19 @@ config :hawk_eye,
     fail_on: :final_attempt,   # or :every_attempt
     cancelled: :ignore,        # or :success, :fail
     include_error: true,
-    include_duration: true
+    include_duration: true,
+    report_start: false        # true: report each attempt's start, so HawkEye times each run
   ],
   enabled: true                # false turns every ping into a no-op
 ```
+
+## Run times
+
+With `report_start: true`, each attempt also reports when it starts. HawkEye then times every
+run, shows the run times on the monitor's page, and alerts when a run starts but doesn't
+finish within the monitor's maximum run time (its grace time unless you set one under
+Advanced). A retried job starts again on each attempt, so set the maximum run time to cover
+the retries' backoff. A job's result is always sent after its start.
 
 ## Other schedulers
 
@@ -98,8 +108,9 @@ end)
 ```
 
 `track/2` reports success when the function returns and failure when it raises, throws or
-exits (then reraises). You can also report directly with `HawkEye.ping/2`,
-`HawkEye.fail/2` and `HawkEye.exit_status/3`.
+exits (then reraises). Pass `start: true` to report the start first, so HawkEye times the
+run. You can also report directly with `HawkEye.start/2`, `HawkEye.ping/2`, `HawkEye.fail/2`
+and `HawkEye.exit_status/3`.
 
 ## Which jobs to monitor
 
