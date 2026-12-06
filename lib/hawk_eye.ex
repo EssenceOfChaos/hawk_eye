@@ -6,8 +6,10 @@ defmodule HawkEye do
   an account: [create one free](https://hawkeye.observer/register?utm_medium=docs&utm_source=hawk_eye&utm_campaign=elixir) (no credit card; the
   Free plan includes 5 monitors).
 
-  A heartbeat monitor expects a ping every period (for example once a day). When a ping is
-  late, or the job reports a failure, HawkEye opens an incident and alerts you. HawkEye checks
+  A heartbeat monitor expects a ping on the job's cron schedule, or every period (for example
+  once a day). When a ping is late, or the job reports a failure, HawkEye opens an incident and
+  alerts you. A job that also reports when it starts (`start/2`, or `start: true` on `track/3`)
+  gets each run timed, and an alert when a run starts but doesn't finish in time. HawkEye checks
   the deadline from outside your application, so it still alerts when your application,
   node or scheduler is down and nothing runs at all.
 
@@ -53,7 +55,24 @@ defmodule HawkEye do
   Reports that the job ran successfully.
   """
   @spec ping(token(), keyword()) :: result()
-  def ping(token, opts \\ []), do: deliver(token, "", opts)
+  def ping(token, opts \\ []), do: deliver(token, "", opts) |> result()
+
+  @doc """
+  Reports that the job started a run. HawkEye times the run until the next `ping/2`, `fail/2`
+  or `exit_status/3`, and alerts if it doesn't finish within the monitor's maximum run time
+  (its grace time unless you set one). The start counts as checking in, so a long run is
+  never called late.
+  """
+  @spec start(token(), keyword()) :: result()
+  def start(token, opts \\ []), do: token |> start_run(opts) |> result()
+
+  # Sends a start and returns what a finish must wait for: the background task sending it (a finish that overtook it would leave HawkEye with
+  # a run that never ends). nil when it was sent synchronously or not at all.
+  @doc false
+  def start_run(token, opts), do: deliver(token, "/start", opts)
+
+  defp result({:ok, pid}) when is_pid(pid), do: :ok
+  defp result(other), do: other
 
   @doc """
   Reports that the job failed. HawkEye opens an incident straight away.
@@ -61,14 +80,14 @@ defmodule HawkEye do
       HawkEye.fail(token, message: Exception.message(error))
   """
   @spec fail(token(), keyword()) :: result()
-  def fail(token, opts \\ []), do: deliver(token, "/fail", opts)
+  def fail(token, opts \\ []), do: deliver(token, "/fail", opts) |> result()
 
   @doc """
   Reports the job's exit status: `0` is success, anything from `1` to `255` a failure.
   """
   @spec exit_status(token(), 0..255, keyword()) :: result()
   def exit_status(token, status, opts \\ []) when is_integer(status) and status in 0..255 do
-    deliver(token, "/" <> Integer.to_string(status), opts)
+    token |> deliver("/" <> Integer.to_string(status), opts) |> result()
   end
 
   @doc """
@@ -78,11 +97,21 @@ defmodule HawkEye do
   unchanged. Returns what `fun` returns. A return value is never treated as a failure: call
   `fail/2` yourself if `{:error, _}` means the job failed.
 
-  Accepts the options of `ping/2` except `:message`.
+  Accepts the options of `ping/2` except `:message`, and:
+
+  * `:start` - `true` also reports the start first (`start/2`), so HawkEye times the run.
+    Defaults to `false`.
   """
   @spec track(token(), (-> value), keyword()) :: value when value: var
   def track(token, fun, opts \\ []) when is_function(fun, 0) do
+    {report_start, opts} = Keyword.pop(opts, :start, false)
     opts = Keyword.delete(opts, :message)
+
+    opts =
+      case report_start && start_run(token, opts) do
+        {:ok, pid} when is_pid(pid) -> Keyword.put(opts, :after, pid)
+        _ -> opts
+      end
 
     try do
       fun.()
@@ -122,15 +151,17 @@ defmodule HawkEye do
 
   defp send_ping(base_url, token, suffix, opts) do
     message = Keyword.get(opts, :message)
+    wait = Keyword.get(opts, :after)
 
     if Keyword.get(opts, :async, true) do
       try do
-        {:ok, _pid} =
+        {:ok, pid} =
           Task.Supervisor.start_child(HawkEye.TaskSupervisor, fn ->
+            wait_for(wait)
             Client.post(base_url, token, suffix, message)
           end)
 
-        :ok
+        {:ok, pid}
       catch
         :exit, _ ->
           Logger.warning(
@@ -140,7 +171,23 @@ defmodule HawkEye do
           {:error, :not_started}
       end
     else
+      wait_for(wait)
       Client.post(base_url, token, suffix, message)
     end
   end
+
+  # Waits until the task sending an earlier ping (a start) has finished, so this one arrives after it; never longer than that task's three
+  # attempts could take.
+  defp wait_for(pid) when is_pid(pid) do
+    ref = Process.monitor(pid)
+    limit = 3 * Application.get_env(:hawk_eye, :timeout, 10_000) + 5_000
+
+    receive do
+      {:DOWN, ^ref, :process, _, _} -> :ok
+    after
+      limit -> Process.demonitor(ref, [:flush])
+    end
+  end
+
+  defp wait_for(_), do: :ok
 end

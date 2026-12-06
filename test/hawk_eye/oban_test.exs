@@ -83,6 +83,39 @@ defmodule HawkEye.ObanTest do
                     "MyApp.Nightly was discarded on attempt 1 of 3: :bad_input", _}
   end
 
+  defp start_event(job \\ job()),
+    do: :telemetry.execute([:oban, :job, :start], %{system_time: 0}, %{job: job, conf: nil})
+
+  test "starts aren't reported by default" do
+    start_event()
+    refute_receive {:ping, _, _, _, _}, 100
+  end
+
+  test "report_start: true reports each attempt's start, then its result" do
+    :ok = HawkEye.Oban.attach(workers: %{MyApp.Nightly => @token}, report_start: true)
+    start_event()
+    assert_receive {:ping, @url <> @token <> "/start", _, _, _}
+    stop(:success)
+    assert_receive {:ping, @url <> @token, _, "completed in 1250 ms", _}
+    start_event(job("MyApp.Other"))
+    refute_receive {:ping, _, _, _, _}, 100
+  end
+
+  test "a job's result never reaches HawkEye before its start, even when the start is retried" do
+    :ok = HawkEye.Oban.attach(workers: %{MyApp.Nightly => @token}, report_start: true)
+    Application.put_env(:hawk_eye, :retry_delays, [200, 0])
+    on_exit(fn -> Application.put_env(:hawk_eye, :retry_delays, [0, 0]) end)
+    HawkEye.TestHTTP.queue([{:ok, 503}])
+
+    start_event()
+    stop(:success)
+
+    assert_receive {:ping, @url <> @token <> "/start", _, _, _}
+    assert_receive {:ping, second, _, _, _}, 1_000
+    assert second == @url <> @token <> "/start"
+    assert_receive {:ping, @url <> @token, _, "completed in 1250 ms", _}, 1_000
+  end
+
   test "snoozed and canceled jobs aren't reported by default" do
     stop(:snoozed, %{result: {:snooze, 60}})
     stop(:cancelled, %{result: {:cancel, :nothing_to_do}})

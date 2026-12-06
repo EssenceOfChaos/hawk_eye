@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- `HawkEye.start/2` reports that a job started a run. HawkEye times each run and alerts when one starts but
+  doesn't finish within the monitor's maximum run time.
+- `HawkEye.track/3` takes `start: true` to report the start before running the function.
+- `HawkEye.Oban` takes `report_start: true` to report each attempt's start. Off by default: a retried job
+  starts again on each attempt, so set the monitor's maximum run time to cover the retries' backoff.
+- A job's result is always sent after its start, even when the start has to be retried.
+
 ## 0.1.1
 
 Documentation only; no code changes.
